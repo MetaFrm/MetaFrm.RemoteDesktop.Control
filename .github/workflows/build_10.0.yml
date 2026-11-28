@@ -8,8 +8,8 @@ on:
 env:
   COMPLETED_MESSAGE: "CI/CD Failed !!"
   METAFRM_UPLOADMODULE: "temp/MetaFrameworkManagementSystemUploadModule" # + "${{env.NET_VERSION}}.0.zip"
-  IS_DEPLOY: "N" 
-  PUSH_NUGET: "N"
+  UPLOAD_MODULE: ${{ vars.UPLOAD_MODULE || 'Y' }}
+  PUSH_NUGET: ${{ vars.PUSH_NUGET || 'Y' }}
 
 jobs:
   build:
@@ -69,7 +69,7 @@ jobs:
       shell: pwsh
       if: runner.os == 'Windows'
       run: |
-        "DLL_PATH=net${{env.NET_VERSION}}/bin/Release/net${{env.NET_VERSION}}.0-windows/${{vars.NAMESPACE}}.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "DLL_PATH=net${{env.NET_VERSION}}/bin/Release/net${{env.NET_VERSION}}.0${{ vars.DEPLOY_ZIP == '' && '-windows' || '' }}/${{vars.NAMESPACE}}.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         powershell -Command "Invoke-WebRequest -Uri 'https://download.metafrm.net/github/MetaFrameworkManagementSystemUploadModule${{env.NET_VERSION}}.0.zip' -OutFile '$env:METAFRM_UPLOADMODULE{{env.NET_VERSION}}.0.zip'"
         powershell -Command "Expand-Archive -Path '$env:METAFRM_UPLOADMODULE{{env.NET_VERSION}}.0.zip' -DestinationPath 'temp' -Force"
         dotnet workload install maui --ignore-failed-sources
@@ -114,7 +114,7 @@ jobs:
       shell: pwsh
       if: ${{ env.PUSH_NUGET == 'Y' && github.ref == 'refs/heads/master' }}
       run: |
-        dotnet pack "$env:PROJECT_PATH" -c Release --no-build --output .
+        dotnet pack "net${{env.NET_VERSION}}" -c Release --no-build --output .
         if ($LASTEXITCODE -ne 0) {
           "COMPLETED_MESSAGE=Pack nugets Fail !!" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           exit 1
@@ -128,7 +128,7 @@ jobs:
 
     - name: Upload Module
       shell: pwsh
-      if: ${{ env.IS_DEPLOY == 'Y' && github.ref == 'refs/heads/master' }}
+      if: ${{ env.UPLOAD_MODULE == 'Y' && github.ref == 'refs/heads/master' }}
       run: |
         dotnet "${{env.METAFRM_UPLOADMODULE}}.dll" "${{secrets.METAFRM_UPLOADMODULE_ACCESSKEY}}" "${{github.event.pusher.email}}^${{secrets.PASSWORD}}" "upload" $env:DLL_ID "$env:DLL_PATH" "${{vars.NAMESPACE}}"
         if ($LASTEXITCODE -ne 0) {
@@ -195,7 +195,8 @@ jobs:
         mkdir -p temp
         powershell -Command "Invoke-WebRequest -Uri 'https://download.metafrm.net/github/MetaFrameworkManagementSystemUploadModule${{env.NET_VERSION}}.0.zip' -OutFile '${{env.METAFRM_UPLOADMODULE}}${{env.NET_VERSION}}.0.zip'"
         powershell -Command "Expand-Archive -Path '${{env.METAFRM_UPLOADMODULE}}${{env.NET_VERSION}}.0.zip' -DestinationPath 'temp' -Force"
-
+        "METAFRM_UPLOADMODULE_ZIP=${{vars.DEPLOY_ZIP}}${{env.NET_VERSION}}.0.zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        # METAFRM_UPLOADMODULE_ZIP 은 DEPLOY_ZIP에 값이 있을때만 필요합니다.
 
     - name: Restore dependencies, Build Release, Test Release
       run: |
@@ -215,16 +216,14 @@ jobs:
           exit 1
         }
 
-    - name: Backup
+    - name: Backup, Publish, IIS stop, Sleep for 1 seconds, Deploy to IIS, IIS start
+      if: vars.DEPLOY_ZIP == ''
       run: |
         xcopy /s "${{vars.DEPLOY_PATH}}\${{vars.DEPLOY_NAME}}\*" "${{vars.DEPLOY_PATH}}\${{steps.current-time.outputs.formattedTime}}_${{vars.DEPLOY_NAME}}\*"
         if ($LASTEXITCODE -ne 0) {
           "COMPLETED_MESSAGE=[Self-hosted] Backup Fail !!" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           exit 1
         }
-
-    - name: Publish, IIS stop
-      run: |
         dotnet publish "net${{env.NET_VERSION}}" -c Release
         if ($LASTEXITCODE -ne 0) {
           "COMPLETED_MESSAGE=[Self-hosted] Publish Fail !!" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -240,12 +239,7 @@ jobs:
           "COMPLETED_MESSAGE=[Self-hosted] IIS apppool stop Fail !!" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           exit 1
         }
-        
-    - name: Sleep for 1 seconds
-      run: Start-Sleep -Seconds 1
-
-    - name: Deploy to IIS, IIS start
-      run: |
+        Start-Sleep -Seconds 1
         xcopy /s /y "net${{env.NET_VERSION}}\bin\Release\net${{env.NET_VERSION}}.0\publish\*" "${{vars.DEPLOY_PATH}}\${{vars.DEPLOY_NAME}}"
         if ($LASTEXITCODE -ne 0) {
           "COMPLETED_MESSAGE=[Self-hosted] Deploy to IIS Fail !!" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -259,6 +253,41 @@ jobs:
         C:\Windows\system32\inetsrv\appcmd start site "${{vars.SITE_APPPOOL}}"
         if ($LASTEXITCODE -ne 0) {
           "COMPLETED_MESSAGE=[Self-hosted] IIS site start Fail !!" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          exit 1
+        }
+
+
+    - name: Zip, Copy
+      if: vars.DEPLOY_ZIP != ''
+      run: |
+        cd net10\bin\Release\net10.0
+        try {
+          $sourcePath = (Get-Location).Path
+          $zipPath = Join-Path $sourcePath '${{env.METAFRM_UPLOADMODULE_ZIP}}'
+          if (Test-Path $zipPath) {
+            Remove-Item $zipPath -Force
+          }
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $files = Get-ChildItem -Path $sourcePath -File -Recurse -Force | Where-Object { $_.FullName -ne $zipPath }
+          $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            foreach ($file in $files) {
+              $entryName = $file.FullName.Substring($sourcePath.Length + 1).Replace('\', '/')
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+          } finally {
+            $archive.Dispose()
+          }
+        } catch {
+          Write-Error $_
+          "COMPLETED_MESSAGE=[Self-hosted] Zip Fail !!" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          exit 1
+        }
+        cd ..\..\..\..\
+        xcopy /y "net10\bin\Release\net10.0\${{env.METAFRM_UPLOADMODULE_ZIP}}" "C:\metafrm.net\download\github\*"
+        if ($LASTEXITCODE -ne 0) {
+          "COMPLETED_MESSAGE=[Self-hosted] Copy Fail !!" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           exit 1
         }
 
